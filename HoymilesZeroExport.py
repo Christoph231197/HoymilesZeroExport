@@ -1,5 +1,6 @@
 # HoymilesZeroExport - https://github.com/reserve85/HoymilesZeroExport
 # Copyright (C) 2023, Tobias Kraft
+# Checking Phase Min Limit 
 
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -756,6 +757,20 @@ class Shelly3EMPro(Shelly):
           + em.get('b_act_power', 0)
           + em.get('c_act_power', 0)))
         )
+
+    def GetPhasePowermeterWatts(self):
+        """Return active power per phase (L1, L2, L3) in watts."""
+        if not self.fw_new_api:
+            raise RuntimeError("Per-phase readings require Shelly Pro 3EM RPC firmware API v2+")
+        data = self.GetRpcJson('/Shelly.GetStatus')
+        em = data.get('em:0', data.get('em1:0'))
+        if em is None:
+            raise KeyError("Shelly status does not contain em:0 or em1:0")
+        return {
+            'L1': float(em['a_act_power']),
+            'L2': float(em['b_act_power']),
+            'L3': float(em['c_act_power']),
+        }
 
 class ESPHome(Powermeter):
     def __init__(self, ip: str, port: str, domain: str, id: str):
@@ -1667,6 +1682,10 @@ LOG_TEMPERATURE = config.getboolean('COMMON', 'LOG_TEMPERATURE')
 SET_INVERTER_TO_MIN_ON_POWERMETER_ERROR = config.getboolean('COMMON', 'SET_INVERTER_TO_MIN_ON_POWERMETER_ERROR', fallback=False)
 DISTRIBUTE_LIMIT_BY_ACTUAL_POWER = config.getboolean('COMMON', 'DISTRIBUTE_LIMIT_BY_ACTUAL_POWER', fallback=False)
 powermeter_target_point = config.getint('CONTROL', 'POWERMETER_TARGET_POINT')
+# Per-phase export floors for Shelly Pro 3EM (negative values mean export).
+MIN_PHASE_POWER_L1 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L1', fallback=-750.0)
+MIN_PHASE_POWER_L2 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L2', fallback=-750.0)
+MIN_PHASE_POWER_L3 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L3', fallback=-750.0)
 POWERMETER_PEAK_DELAY_IN_SECONDS = config.getint('CONTROL', 'POWERMETER_PEAK_DELAY_IN_SECONDS', fallback=0)
 SERIAL_NUMBER = []
 ENABLED = []
@@ -1747,6 +1766,44 @@ if config.has_section("MQTT_CONFIG"):
     CONFIG_PROVIDER = ConfigProviderChain([MQTT, CONFIG_PROVIDER])
     # on a normal exit the broker does not send the last will, so "offline" is published explicitly
     atexit.register(MQTT.stop)
+
+def ApplyPhaseExportLimits(pSetpoint):
+    """Reduce the shared inverter setpoint if any Shelly phase exceeds its export floor.
+
+    Since the inverter setpoint is shared, the largest single-phase violation is
+    used (not the sum of violations). The correction is conservative where the
+    inverter's phase allocation is not known.
+    """
+    if not isinstance(POWERMETER, Shelly3EMPro):
+        return pSetpoint
+    try:
+        phase_watts = POWERMETER.GetPhasePowermeterWatts()
+        floors = {
+            'L1': MIN_PHASE_POWER_L1,
+            'L2': MIN_PHASE_POWER_L2,
+            'L3': MIN_PHASE_POWER_L3,
+        }
+        violations = {
+            phase: floor - phase_watts[phase]
+            for phase, floor in floors.items()
+            if phase_watts[phase] < floor
+        }
+        if violations:
+            # Reduce by the worst single-phase excess export.
+            correction = max(violations.values())
+            adjusted = max(0, CastToInt(pSetpoint - correction))
+            logger.warning(
+                "Phase export limit exceeded: %s; reducing inverter setpoint from %s W to %s W",
+                ', '.join(f"{phase}={phase_watts[phase]:.1f} W (floor {floors[phase]:.1f} W)" for phase in violations),
+                CastToInt(pSetpoint), adjusted)
+            return adjusted
+        logger.info("Shelly phase powers: L1 %.1f W, L2 %.1f W, L3 %.1f W",
+                    phase_watts['L1'], phase_watts['L2'], phase_watts['L3'])
+    except Exception as e:
+        # Do not silently disable the normal total-power control; surface the issue.
+        logger.error("Could not read/apply Shelly per-phase export limits: %s", e)
+    return pSetpoint
+
 
 def main():
     try:
@@ -1831,6 +1888,9 @@ def main():
                     else:
                         time.sleep(POLL_INTERVAL_IN_SECONDS)
 
+                # Enforce each phase's export floor before any early-continue path.
+                newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
+
                 if MAX_DIFFERENCE_BETWEEN_LIMIT_AND_OUTPUTPOWER != 100:
                     CutLimit = CutLimitToProduction(newLimitSetpoint)
                     if CutLimit != newLimitSetpoint:
@@ -1871,8 +1931,9 @@ def main():
 
                 # check for upper and lower limits
                 newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
+                newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
                 # set new limit to inverter
-                SetLimit(newLimitSetpoint)
+                SetLimit(50)
             else:
                 if hasattr(SetLimit, "LastLimit"):
                     SetLimit.LastLimit = -1
