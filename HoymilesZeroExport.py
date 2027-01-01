@@ -1683,9 +1683,9 @@ SET_INVERTER_TO_MIN_ON_POWERMETER_ERROR = config.getboolean('COMMON', 'SET_INVER
 DISTRIBUTE_LIMIT_BY_ACTUAL_POWER = config.getboolean('COMMON', 'DISTRIBUTE_LIMIT_BY_ACTUAL_POWER', fallback=False)
 powermeter_target_point = config.getint('CONTROL', 'POWERMETER_TARGET_POINT')
 # Per-phase export floors for Shelly Pro 3EM (negative values mean export).
-MIN_PHASE_POWER_L1 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L1', fallback=-750.0)
-MIN_PHASE_POWER_L2 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L2', fallback=-750.0)
-MIN_PHASE_POWER_L3 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L3', fallback=-750.0)
+MIN_PHASE_POWER_L1 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L1', fallback=-250.0)
+MIN_PHASE_POWER_L2 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L2', fallback=-250.0)
+MIN_PHASE_POWER_L3 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L3', fallback=-250.0)
 POWERMETER_PEAK_DELAY_IN_SECONDS = config.getint('CONTROL', 'POWERMETER_PEAK_DELAY_IN_SECONDS', fallback=0)
 SERIAL_NUMBER = []
 ENABLED = []
@@ -1800,8 +1800,10 @@ def ApplyPhaseExportLimits(pSetpoint):
         logger.info("Shelly phase powers: L1 %.1f W, L2 %.1f W, L3 %.1f W",
                     phase_watts['L1'], phase_watts['L2'], phase_watts['L3'])
     except Exception as e:
-        # Do not silently disable the normal total-power control; surface the issue.
-        logger.error("Could not read/apply Shelly per-phase export limits: %s", e)
+        # Fail safe: if phase readings are unavailable, request minimum output.
+        # SetLimit() will still enforce the configured inverter minimum.
+        logger.error("Could not read/apply Shelly per-phase export limits; requesting minimum output: %s", e)
+        return 0
     return pSetpoint
 
 
@@ -1814,6 +1816,7 @@ def main():
             for i in range(INVERTER_COUNT):
                 SetHoymilesPowerStatus(i, True)
             newLimitSetpoint = GetMinWattFromAllInverters()
+            newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
             SetLimit(newLimitSetpoint)
             GetHoymilesActualPower()
             GetCheckBattery()
@@ -1868,6 +1871,7 @@ def main():
                         else:
                             newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
                         newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
+                        newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
                         SetLimit(newLimitSetpoint)
                         RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
                         if RemainingDelay > 0:
@@ -1880,6 +1884,7 @@ def main():
                             PreviousLimitSetpoint = hoymilesActualPower
                         newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
                         newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
+                        newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
                         SetLimit(newLimitSetpoint)
                         RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
                         if RemainingDelay > 0:
