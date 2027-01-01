@@ -1933,7 +1933,7 @@ def main():
                 newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
                 newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
                 # set new limit to inverter
-                SetLimit(50)
+                SetLimit(newLimitSetpoint)
             else:
                 if hasattr(SetLimit, "LastLimit"):
                     SetLimit.LastLimit = -1
