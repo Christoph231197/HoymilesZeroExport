@@ -149,8 +149,79 @@ def GetLimitsByActualPower(pNonBatteryInvertersLimit):
             logger.error(e)
         return None
 
+def ApplyPhaseExportLimits(pSetpoint):
+    """Regulate inverter power to protect each Shelly 3EM Pro phase.
+
+    The configured phase floor is the hard target (normally -250 W). The margin
+    starts corrective action earlier. While protection is active, increases are
+    held back until every phase has recovered past a hysteresis release level.
+    If phase measurements are unavailable, request the lowest configured output.
+    """
+    global PHASE_PROTECTION_ACTIVE, PHASE_PROTECTION_MAX_SETPOINT
+
+    try:
+        if not isinstance(POWERMETER, Shelly3EMPro):
+            raise RuntimeError("Selected powermeter is not Shelly3EMPro")
+
+        readings = POWERMETER.GetPhasePowermeterWatts()
+        floors = {"L1": MIN_PHASE_POWER_L1, "L2": MIN_PHASE_POWER_L2,
+                  "L3": MIN_PHASE_POWER_L3}
+        margin = max(0.0, PHASE_PROTECTION_MARGIN_W)
+        trip_levels = {phase: floor + margin for phase, floor in floors.items()}
+        release_levels = {phase: floor + max(2.0 * margin, 20.0)
+                          for phase, floor in floors.items()}
+
+        if PHASE_PROTECTION_ACTIVE and all(
+                readings[phase] >= release_levels[phase] for phase in floors):
+            logger.info("Phase protection recovered; normal increases are permitted")
+            PHASE_PROTECTION_ACTIVE = False
+            PHASE_PROTECTION_MAX_SETPOINT = None
+
+        violations = {phase: trip_levels[phase] - readings[phase]
+                      for phase in floors if readings[phase] < trip_levels[phase]}
+
+        if violations:
+            PHASE_PROTECTION_ACTIVE = True
+            worst_violation = max(violations.values())
+            # Stronger than 1:1 correction to account for control-loop latency.
+            reduction = max(1, int(worst_violation * 1.5 + 0.999))
+            minimum = GetMinWattFromAllInverters()
+            adjusted = max(minimum, CastToInt(pSetpoint) - reduction)
+
+            if PHASE_PROTECTION_MAX_SETPOINT is None:
+                PHASE_PROTECTION_MAX_SETPOINT = adjusted
+            else:
+                PHASE_PROTECTION_MAX_SETPOINT = min(
+                    PHASE_PROTECTION_MAX_SETPOINT, adjusted)
+
+            logger.warning(
+                "Phase protection reducing inverter limit: %s; requested %s W, "
+                "phase-protection cap %s W, minimum available %s W",
+                ", ".join(f"{p}={readings[p]:.1f} W (correction starts at "
+                          f"{trip_levels[p]:.1f} W)" for p in violations),
+                CastToInt(pSetpoint), PHASE_PROTECTION_MAX_SETPOINT, minimum)
+
+        if PHASE_PROTECTION_ACTIVE and PHASE_PROTECTION_MAX_SETPOINT is not None:
+            pSetpoint = min(CastToInt(pSetpoint), PHASE_PROTECTION_MAX_SETPOINT)
+
+        logger.info("Shelly phase powers: L1 %.1f W, L2 %.1f W, L3 %.1f W",
+                    readings["L1"], readings["L2"], readings["L3"])
+        return max(GetMinWattFromAllInverters(), CastToInt(pSetpoint))
+
+    except Exception as e:
+        # Keep the inverters running at their lowest configured output.
+        PHASE_PROTECTION_ACTIVE = True
+        minimum = GetMinWattFromAllInverters()
+        PHASE_PROTECTION_MAX_SETPOINT = minimum
+        logger.error("Shelly phase reading/protection error (%s); requesting minimum "
+                     "available inverter output: %s W", e, minimum)
+        return minimum
+
+
 def SetLimit(pLimit):
     try:
+        # Final phase-protection check for every inverter limit command.
+        pLimit = ApplyPhaseExportLimits(pLimit)
         if not hasattr(SetLimit, "LastLimit"):
             SetLimit.LastLimit = CastToInt(0)
         if not hasattr(SetLimit, "LastLimitAck"):
@@ -546,6 +617,22 @@ def ApplyLimitsToMaxInverterLimits(pInverter, pSetpoint):
 
 def CrossCheckLimit():
     try:
+        # A cross-check resend is also an inverter setpoint command. Re-run the
+        # phase guard first and route any required reduction through SetLimit.
+        current_total_limit = sum(
+            CastToInt(CURRENT_LIMIT[i])
+            for i in range(INVERTER_COUNT) if AVAILABLE[i]
+        )
+        guarded_total_limit = ApplyPhaseExportLimits(current_total_limit)
+        if guarded_total_limit < current_total_limit:
+            logger.warning(
+                "Cross-check resend blocked by phase protection; reducing total "
+                "limit from %s W to %s W",
+                current_total_limit, guarded_total_limit)
+            SetLimit.LastLimitAck = False
+            SetLimit(guarded_total_limit)
+            return
+
         for i in range(INVERTER_COUNT):
             if AVAILABLE[i]:
                 DTULimitInW = DTU.GetActualLimitInW(i)
@@ -1686,6 +1773,11 @@ powermeter_target_point = config.getint('CONTROL', 'POWERMETER_TARGET_POINT')
 MIN_PHASE_POWER_L1 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L1', fallback=-250.0)
 MIN_PHASE_POWER_L2 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L2', fallback=-250.0)
 MIN_PHASE_POWER_L3 = config.getfloat('CONTROL', 'MIN_PHASE_POWER_L3', fallback=-250.0)
+# Trip before the hard export floor to allow for measurement/control latency.
+PHASE_PROTECTION_MARGIN_W = config.getfloat('CONTROL', 'PHASE_PROTECTION_MARGIN_W', fallback=50.0)
+# Phase protection reduces power and holds back increases until phases recover.
+PHASE_PROTECTION_ACTIVE = False
+PHASE_PROTECTION_MAX_SETPOINT = None
 POWERMETER_PEAK_DELAY_IN_SECONDS = config.getint('CONTROL', 'POWERMETER_PEAK_DELAY_IN_SECONDS', fallback=0)
 SERIAL_NUMBER = []
 ENABLED = []
@@ -1767,46 +1859,6 @@ if config.has_section("MQTT_CONFIG"):
     # on a normal exit the broker does not send the last will, so "offline" is published explicitly
     atexit.register(MQTT.stop)
 
-def ApplyPhaseExportLimits(pSetpoint):
-    """Reduce the shared inverter setpoint if any Shelly phase exceeds its export floor.
-
-    Since the inverter setpoint is shared, the largest single-phase violation is
-    used (not the sum of violations). The correction is conservative where the
-    inverter's phase allocation is not known.
-    """
-    if not isinstance(POWERMETER, Shelly3EMPro):
-        return pSetpoint
-    try:
-        phase_watts = POWERMETER.GetPhasePowermeterWatts()
-        floors = {
-            'L1': MIN_PHASE_POWER_L1,
-            'L2': MIN_PHASE_POWER_L2,
-            'L3': MIN_PHASE_POWER_L3,
-        }
-        violations = {
-            phase: floor - phase_watts[phase]
-            for phase, floor in floors.items()
-            if phase_watts[phase] < floor
-        }
-        if violations:
-            # Reduce by the worst single-phase excess export.
-            correction = max(violations.values())
-            adjusted = max(0, CastToInt(pSetpoint - correction))
-            logger.warning(
-                "Phase export limit exceeded: %s; reducing inverter setpoint from %s W to %s W",
-                ', '.join(f"{phase}={phase_watts[phase]:.1f} W (floor {floors[phase]:.1f} W)" for phase in violations),
-                CastToInt(pSetpoint), adjusted)
-            return adjusted
-        logger.info("Shelly phase powers: L1 %.1f W, L2 %.1f W, L3 %.1f W",
-                    phase_watts['L1'], phase_watts['L2'], phase_watts['L3'])
-    except Exception as e:
-        # Fail safe: if phase readings are unavailable, request minimum output.
-        # SetLimit() will still enforce the configured inverter minimum.
-        logger.error("Could not read/apply Shelly per-phase export limits; requesting minimum output: %s", e)
-        return 0
-    return pSetpoint
-
-
 def main():
     try:
         logger.info("---Init---")
@@ -1816,7 +1868,6 @@ def main():
             for i in range(INVERTER_COUNT):
                 SetHoymilesPowerStatus(i, True)
             newLimitSetpoint = GetMinWattFromAllInverters()
-            newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
             SetLimit(newLimitSetpoint)
             GetHoymilesActualPower()
             GetCheckBattery()
@@ -1871,7 +1922,6 @@ def main():
                         else:
                             newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
                         newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
-                        newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
                         SetLimit(newLimitSetpoint)
                         RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
                         if RemainingDelay > 0:
@@ -1884,7 +1934,6 @@ def main():
                             PreviousLimitSetpoint = hoymilesActualPower
                         newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
                         newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
-                        newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
                         SetLimit(newLimitSetpoint)
                         RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
                         if RemainingDelay > 0:
@@ -1892,9 +1941,6 @@ def main():
                             break
                     else:
                         time.sleep(POLL_INTERVAL_IN_SECONDS)
-
-                # Enforce each phase's export floor before any early-continue path.
-                newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
 
                 if MAX_DIFFERENCE_BETWEEN_LIMIT_AND_OUTPUTPOWER != 100:
                     CutLimit = CutLimitToProduction(newLimitSetpoint)
@@ -1936,7 +1982,6 @@ def main():
 
                 # check for upper and lower limits
                 newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
-                newLimitSetpoint = ApplyPhaseExportLimits(newLimitSetpoint)
                 # set new limit to inverter
                 SetLimit(newLimitSetpoint)
             else:
